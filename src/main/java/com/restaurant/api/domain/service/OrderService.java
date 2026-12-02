@@ -2,6 +2,8 @@ package com.restaurant.api.domain.service;
 
 import com.restaurant.api.domain.dto.OrderEstimateRequest;
 import com.restaurant.api.domain.dto.OrderGeneralUpdateRequest;
+import com.restaurant.api.domain.dto.OrderItemAdditionRequest;
+import com.restaurant.api.domain.dto.OrderItemRemovalRequest;
 import com.restaurant.api.domain.dto.OrderItemRequest;
 import com.restaurant.api.domain.dto.OrderItemResponse;
 import com.restaurant.api.domain.dto.OrderPaymentMethodUpdateRequest;
@@ -14,6 +16,7 @@ import com.restaurant.api.domain.enums.OrderType;
 import com.restaurant.api.domain.enums.StatusOrderItem;
 import com.restaurant.api.domain.enums.Role;
 import com.restaurant.api.domain.enums.StatusPayment;
+import com.restaurant.api.domain.enums.TargetHalf;
 import com.restaurant.api.domain.exception.BusinessRulesException;
 import com.restaurant.api.domain.exception.NotFoundException;
 import com.restaurant.api.domain.repository.*;
@@ -32,6 +35,9 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -912,38 +918,11 @@ public class OrderService {
     }
 
     // Se novos adicionais ou remoções foram informados, recalcula as modificações
-    if (request.addIngredients() != null || request.removeIngredients() != null) {
+    if (hasModificationInput(request)) {
       item.getModifications().clear();
-      BigDecimal finalUnitPrice = calculateBasePrice(item.getProduct(), item.getSecondProduct(), item.getPizzaSize());
-
-      if (request.addIngredients() != null && !request.addIngredients().isEmpty()) {
-        Set<Ingredient> ingredientsToAdd = ingredientRepository.findAllByIdInAndActiveTrue(request.addIngredients());
-        for (Ingredient ingredient : ingredientsToAdd) {
-          OrderItemModification mod = new OrderItemModification();
-          mod.setOrderItem(item);
-          mod.setIngredient(ingredient);
-          mod.setModificationType(ModificationType.ADD);
-          mod.setExtraPrice(ingredient.getPrice());
-          mod.setQuantity(1);
-          item.getModifications().add(mod);
-          finalUnitPrice = finalUnitPrice.add(ingredient.getPrice());
-        }
-      }
-
-      if (request.removeIngredients() != null && !request.removeIngredients().isEmpty()) {
-        Set<Ingredient> ingredientsToRemove = ingredientRepository.findAllByIdInAndActiveTrue(request.removeIngredients());
-        for (Ingredient ingredient : ingredientsToRemove) {
-          OrderItemModification mod = new OrderItemModification();
-          mod.setOrderItem(item);
-          mod.setIngredient(ingredient);
-          mod.setModificationType(ModificationType.REMOVE);
-          mod.setExtraPrice(BigDecimal.ZERO);
-          mod.setQuantity(1);
-          item.getModifications().add(mod);
-        }
-      }
-
-      item.setUnitPrice(finalUnitPrice);
+      BigDecimal basePrice = calculateBasePrice(item.getProduct(), item.getSecondProduct(), item.getPizzaSize());
+      BigDecimal extraTotal = applyItemModifications(item, request);
+      item.setUnitPrice(basePrice.add(extraTotal));
     }
 
     OrderItem saved = orderItemRepository.save(item);
@@ -1058,44 +1037,128 @@ public class OrderService {
     }
 
     BigDecimal basePrice = calculateBasePrice(product, secondProduct, pizzaSize);
-    BigDecimal finalUnitPrice = basePrice;
+    BigDecimal extraTotal = applyItemModifications(items, request);
 
-    // Process ingredients additions/removals
-    if (request.addIngredients() != null && !request.addIngredients().isEmpty()) {
-      Set<Ingredient> ingredientsToAdd = ingredientRepository
-          .findAllByIdInAndActiveTrue(request.addIngredients());
-
-      for (Ingredient ingredient : ingredientsToAdd) {
-        OrderItemModification mod = new OrderItemModification();
-        mod.setOrderItem(items);
-        mod.setIngredient(ingredient);
-        mod.setModificationType(ModificationType.ADD);
-        mod.setExtraPrice(ingredient.getPrice());
-        mod.setQuantity(1);
-        items.getModifications().add(mod);
-        finalUnitPrice = finalUnitPrice.add(ingredient.getPrice());
-      }
-    }
-
-    if (request.removeIngredients() != null && !request.removeIngredients().isEmpty()) {
-      Set<Ingredient> ingredientsToRemove = ingredientRepository
-          .findAllByIdInAndActiveTrue(request.removeIngredients());
-      for (Ingredient ingredient : ingredientsToRemove) {
-        OrderItemModification mod = new OrderItemModification();
-        mod.setOrderItem(items);
-        mod.setIngredient(ingredient);
-        mod.setModificationType(ModificationType.REMOVE);
-        mod.setExtraPrice(BigDecimal.ZERO);
-        mod.setQuantity(1);
-
-        items.getModifications().add(mod);
-      }
-    }
-
-    items.setUnitPrice(finalUnitPrice);
+    items.setUnitPrice(basePrice.add(extraTotal));
     OrderItem savedItem = orderItemRepository.save(items);
 
     return OrderItemResponse.fromEntity(savedItem);
+  }
+
+  private static final int MAX_EXTRA_INGREDIENT_QTY = 5;
+
+  private boolean hasModificationInput(OrderItemRequest request) {
+    return request.addIngredients() != null
+        || request.removeIngredients() != null
+        || request.additions() != null
+        || request.removals() != null;
+  }
+
+  private TargetHalf resolveTargetHalf(OrderItem item, TargetHalf requestedHalf) {
+    if (item.getSecondProduct() == null || requestedHalf == null) {
+      return TargetHalf.WHOLE;
+    }
+    return requestedHalf;
+  }
+
+  /**
+   * Agrupa e aplica adições (com quantidade e limite de 5 por ingrediente) e retiradas por metade.
+   */
+  private BigDecimal applyItemModifications(OrderItem item, OrderItemRequest request) {
+    record ModKey(Long ingredientId, TargetHalf half) {}
+
+    Map<ModKey, Integer> groupedAdditions = new LinkedHashMap<>();
+    if (request.additions() != null && !request.additions().isEmpty()) {
+      for (OrderItemAdditionRequest add : request.additions()) {
+        if (add == null || add.ingredientId() == null) {
+          continue;
+        }
+        int qty = add.quantity() != null ? add.quantity() : 1;
+        if (qty < 1) {
+          throw new BusinessRulesException("Quantidade do ingrediente adicional deve ser no mínimo 1.");
+        }
+        TargetHalf half = resolveTargetHalf(item, add.targetHalf());
+        ModKey key = new ModKey(add.ingredientId(), half);
+        groupedAdditions.merge(key, qty, Integer::sum);
+      }
+    } else if (request.addIngredients() != null && !request.addIngredients().isEmpty()) {
+      for (Long ingId : request.addIngredients()) {
+        if (ingId != null) {
+          groupedAdditions.merge(new ModKey(ingId, TargetHalf.WHOLE), 1, Integer::sum);
+        }
+      }
+    }
+
+    Map<Long, Integer> totalPerIngredient = new HashMap<>();
+    for (Map.Entry<ModKey, Integer> entry : groupedAdditions.entrySet()) {
+      int totalForIng = totalPerIngredient.merge(entry.getKey().ingredientId(), entry.getValue(), Integer::sum);
+      if (totalForIng > MAX_EXTRA_INGREDIENT_QTY) {
+        throw new BusinessRulesException(
+            "Limite máximo de " + MAX_EXTRA_INGREDIENT_QTY + " unidades por ingrediente adicional excedido.");
+      }
+    }
+
+    Set<ModKey> groupedRemovals = new LinkedHashSet<>();
+    if (request.removals() != null && !request.removals().isEmpty()) {
+      for (OrderItemRemovalRequest rem : request.removals()) {
+        if (rem != null && rem.ingredientId() != null) {
+          groupedRemovals.add(new ModKey(rem.ingredientId(), resolveTargetHalf(item, rem.targetHalf())));
+        }
+      }
+    } else if (request.removeIngredients() != null && !request.removeIngredients().isEmpty()) {
+      for (Long ingId : request.removeIngredients()) {
+        if (ingId != null) {
+          groupedRemovals.add(new ModKey(ingId, TargetHalf.WHOLE));
+        }
+      }
+    }
+
+    Set<Long> allIngredientIds = new LinkedHashSet<>();
+    groupedAdditions.keySet().forEach(k -> allIngredientIds.add(k.ingredientId()));
+    groupedRemovals.forEach(k -> allIngredientIds.add(k.ingredientId()));
+
+    if (allIngredientIds.isEmpty()) {
+      return BigDecimal.ZERO;
+    }
+
+    Map<Long, Ingredient> ingredientMap = ingredientRepository.findAllByIdInAndActiveTrue(allIngredientIds)
+        .stream()
+        .collect(Collectors.toMap(Ingredient::getId, ing -> ing));
+
+    BigDecimal extraTotal = BigDecimal.ZERO;
+    for (Map.Entry<ModKey, Integer> entry : groupedAdditions.entrySet()) {
+      Ingredient ingredient = ingredientMap.get(entry.getKey().ingredientId());
+      if (ingredient == null) {
+        continue;
+      }
+      int qty = entry.getValue();
+      OrderItemModification mod = new OrderItemModification();
+      mod.setOrderItem(item);
+      mod.setIngredient(ingredient);
+      mod.setModificationType(ModificationType.ADD);
+      mod.setTargetHalf(entry.getKey().half());
+      mod.setExtraPrice(ingredient.getPrice());
+      mod.setQuantity(qty);
+      item.getModifications().add(mod);
+      extraTotal = extraTotal.add(ingredient.getPrice().multiply(BigDecimal.valueOf(qty)));
+    }
+
+    for (ModKey remKey : groupedRemovals) {
+      Ingredient ingredient = ingredientMap.get(remKey.ingredientId());
+      if (ingredient == null) {
+        continue;
+      }
+      OrderItemModification mod = new OrderItemModification();
+      mod.setOrderItem(item);
+      mod.setIngredient(ingredient);
+      mod.setModificationType(ModificationType.REMOVE);
+      mod.setTargetHalf(remKey.half());
+      mod.setExtraPrice(BigDecimal.ZERO);
+      mod.setQuantity(1);
+      item.getModifications().add(mod);
+    }
+
+    return extraTotal;
   }
 
   public List<OrderItemResponse> itemsList(Long orderId) {

@@ -1,6 +1,7 @@
 package com.restaurant.api.domain.entity;
 
 import com.restaurant.api.domain.enums.ModificationType;
+import com.restaurant.api.domain.enums.TargetHalf;
 import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.Setter;
@@ -30,6 +31,10 @@ public class OrderItemModification {
   @Enumerated(EnumType.STRING)
   @Column(name = "type", nullable = false)
   private ModificationType modificationType;
+
+  @Enumerated(EnumType.STRING)
+  @Column(name = "target_half", nullable = false)
+  private TargetHalf targetHalf = TargetHalf.WHOLE;
 
   @Column(name = "extra_price", nullable = false)
   private BigDecimal extraPrice;
